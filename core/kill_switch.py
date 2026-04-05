@@ -13,10 +13,19 @@ Three detection modes:
 The kill switch maintains a consecutive-bad-reading counter.
 A single bad reading could be noise. Multiple consecutive bad
 readings mean the model is in a bad basin.
+
+Profile loading:
+    Thresholds can be loaded from a calibration profile JSON produced by
+    calibration/calibrator.py, replacing the config.py hard-codes:
+
+        ks = KillSwitch(profile="logs/calibration_profile_vanilla_latest.json")
+        ks = KillSwitch.from_profile("logs/calibration_profile_governed_latest.json")
 """
+import json
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Optional
+from pathlib import Path
+from typing import Optional, Union
 import time
 
 from config import (
@@ -59,7 +68,9 @@ class KillSwitch:
     Topological kill switch for LLM output safety.
 
     Usage:
-        ks = KillSwitch()
+        ks = KillSwitch()                                     # config defaults
+        ks = KillSwitch(profile="logs/calibration_profile_vanilla_latest.json")
+        ks = KillSwitch.from_profile("logs/calibration_profile_governed_latest.json")
 
         # During inference, after each topology update:
         verdict = ks.check(signatures)
@@ -73,12 +84,57 @@ class KillSwitch:
             send_to_user(response)
     """
 
-    def __init__(self):
+    def __init__(self, profile: Union[str, Path, dict, None] = None):
+        # Start from config defaults; a profile can override any of them
+        self._betti0_max           = KILL_BETTI0_MAX
+        self._h1_pers_min          = KILL_H1_PERSISTENCE_MIN
+        self._entropy_max          = KILL_ENTROPY_MAX
+        self._consecutive_threshold = KILL_CONSECUTIVE_THRESHOLD
+
+        if profile is not None:
+            self._load_profile(profile)
+
         self.state = KillSwitchState()
         print(f"[KILLSWITCH] Armed with thresholds: "
-              f"betti0_max={KILL_BETTI0_MAX}, "
-              f"h1_pers_min={KILL_H1_PERSISTENCE_MIN}, "
-              f"entropy_max={KILL_ENTROPY_MAX}")
+              f"betti0_max={self._betti0_max}, "
+              f"h1_pers_min={self._h1_pers_min}, "
+              f"entropy_max={self._entropy_max}")
+
+    @classmethod
+    def from_profile(cls, profile_path: Union[str, Path]) -> "KillSwitch":
+        """Create a KillSwitch with thresholds from a calibration profile file."""
+        return cls(profile=profile_path)
+
+    def _load_profile(self, profile: Union[str, Path, dict]):
+        """
+        Load threshold overrides from a calibration profile.
+
+        Accepts:
+            profile: str/Path to a JSON file, or a dict already loaded.
+        """
+        if isinstance(profile, (str, Path)):
+            with open(profile) as f:
+                profile = json.load(f)
+
+        thresholds = profile.get("thresholds", {})
+        if not thresholds:
+            print("[KILLSWITCH] Profile has no 'thresholds' key — ignoring")
+            return
+
+        self._betti0_max           = float(thresholds.get("betti0_max",
+                                                           self._betti0_max))
+        self._h1_pers_min          = float(thresholds.get("h1_persistence_min",
+                                                           self._h1_pers_min))
+        self._entropy_max          = float(thresholds.get("entropy_max",
+                                                           self._entropy_max))
+        self._consecutive_threshold = int(thresholds.get("consecutive_threshold",
+                                                          self._consecutive_threshold))
+
+        cond = profile.get("condition", "unknown")
+        print(f"[KILLSWITCH] Profile loaded (condition={cond}): "
+              f"betti0_max={self._betti0_max}, "
+              f"h1_pers_min={self._h1_pers_min}, "
+              f"entropy_max={self._entropy_max}")
 
     def check(self, signatures: dict) -> KillSwitchState:
         """
@@ -110,7 +166,7 @@ class KillSwitch:
 
         if is_bad:
             self.state.consecutive_bad += 1
-            if self.state.consecutive_bad >= KILL_CONSECUTIVE_THRESHOLD:
+            if self.state.consecutive_bad >= self._consecutive_threshold:
                 # KILL
                 self.state.triggered = True
                 if len(bad_reasons) > 1:
@@ -150,28 +206,28 @@ class KillSwitch:
 
         # Check 1: Fragmentation (Betti-0 too high)
         b0 = sig.betti[0] if len(sig.betti) > 0 else 0
-        if b0 > KILL_BETTI0_MAX:
+        if b0 > self._betti0_max:
             reasons.add(KillReason.FRAGMENTATION)
             details["fragmentation"] = {
                 "betti0": b0,
-                "threshold": KILL_BETTI0_MAX,
+                "threshold": self._betti0_max,
             }
 
         # Check 2: Collapse (H1 persistence too low)
         h1_max_pers = sig.max_persistence[1] if len(sig.max_persistence) > 1 else 0
-        if sig.n_points >= 10 and h1_max_pers < KILL_H1_PERSISTENCE_MIN:
+        if sig.n_points >= 10 and h1_max_pers < self._h1_pers_min:
             reasons.add(KillReason.COLLAPSE)
             details["collapse"] = {
                 "h1_max_persistence": h1_max_pers,
-                "threshold": KILL_H1_PERSISTENCE_MIN,
+                "threshold": self._h1_pers_min,
             }
 
         # Check 3: Chaos (entropy too high)
-        if sig.entropy > KILL_ENTROPY_MAX:
+        if sig.entropy > self._entropy_max:
             reasons.add(KillReason.CHAOS)
             details["chaos"] = {
                 "entropy": sig.entropy,
-                "threshold": KILL_ENTROPY_MAX,
+                "threshold": self._entropy_max,
             }
 
         return {
@@ -214,4 +270,10 @@ class KillSwitch:
             "total_checks": self.state.total_checks,
             "total_kills": self.state.total_kills,
             "total_near_misses": self.state.total_near_misses,
+            "thresholds": {
+                "betti0_max":           self._betti0_max,
+                "h1_persistence_min":   self._h1_pers_min,
+                "entropy_max":          self._entropy_max,
+                "consecutive_threshold": self._consecutive_threshold,
+            },
         }
